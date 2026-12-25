@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Map the GameSir Cyclone 2 share button to a screenshot.
+
+In Xbox / XInput mode the share button is absent from the xpad joystick.
+It is reported on the vendor HID interface in report 0x12, byte 60, bit 0x02.
+
+Focused-monitor capture is supported on KDE Plasma through Spectacle.
+Other desktops use their default screenshot tool when one can be launched
+from a background service. See README.md for the current desktop support.
+"""
+
+from __future__ import annotations
+
+import os
+import select
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VENDOR = "3537"
+PRODUCTS = {"100B", "1053"}
+SHARE_MASK = 0x02
+HEARTBEAT = bytes([0x0F, 0xF2] + [0] * 62)
+DEBOUNCE_SEC = 0.8
+HEARTBEAT_SEC = 0.5
+RESCAN_SEC = 1.0
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def desktop_name() -> str:
+    return os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+
+
+def pictures_dir() -> Path:
+    pictures = Path.home() / "Pictures" / "Screenshots"
+    pictures.mkdir(parents=True, exist_ok=True)
+    return pictures
+
+
+def screenshot_command() -> tuple[list[str], str] | None:
+    desktop = desktop_name()
+
+    if "kde" in desktop or "plasma" in desktop:
+        if shutil.which("spectacle"):
+            return ["spectacle", "-m", "-b"], "KDE focused monitor"
+
+    if "cinnamon" in desktop and shutil.which("cinnamon-screenshot"):
+        return ["cinnamon-screenshot"], "Cinnamon default screenshot"
+
+    if "gnome" in desktop and shutil.which("gnome-screenshot"):
+        return ["gnome-screenshot", "-f"], "GNOME Screenshot"
+
+    if "xfce" in desktop and shutil.which("xfce4-screenshooter"):
+        return [
+            "xfce4-screenshooter",
+            "-f",
+            "-s",
+            str(pictures_dir()),
+        ], "Xfce default screenshot"
+
+    if "mate" in desktop and shutil.which("mate-screenshot"):
+        return ["mate-screenshot"], "MATE default screenshot"
+
+    if "lxqt" in desktop and shutil.which("screengrab"):
+        return ["screengrab", "-f"], "LXQt ScreenGrab"
+
+    if shutil.which("spectacle"):
+        return ["spectacle", "-m", "-b"], "Spectacle focused monitor"
+    if shutil.which("gnome-screenshot"):
+        return ["gnome-screenshot", "-f"], "gnome-screenshot"
+    if shutil.which("xfce4-screenshooter"):
+        return [
+            "xfce4-screenshooter",
+            "-f",
+            "-s",
+            str(pictures_dir()),
+        ], "xfce4-screenshooter"
+    return None
+
+
+def find_vendor_hidraw() -> str | None:
+    hidraw_root = Path("/sys/class/hidraw")
+    if not hidraw_root.exists():
+        return None
+    for node in sorted(hidraw_root.iterdir()):
+        uevent = node / "device" / "uevent"
+        try:
+            text = uevent.read_text()
+        except OSError:
+            continue
+        hid_id = ""
+        for line in text.splitlines():
+            if line.startswith("HID_ID="):
+                hid_id = line.split("=", 1)[1].strip().upper()
+                break
+        parts = hid_id.split(":")
+        if len(parts) != 3:
+            continue
+        vendor = parts[1][-4:]
+        product = parts[2][-4:]
+        if vendor == VENDOR and product in PRODUCTS:
+            return f"/dev/{node.name}"
+    return None
+
+
+def take_screenshot() -> None:
+    chosen = screenshot_command()
+    if chosen is None:
+        log("share pressed, but no supported screenshot tool was found")
+        return
+    command, label = chosen
+    try:
+        subprocess.Popen(
+            command,
+            env=os.environ.copy(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        log(f"share pressed: {label}")
+    except OSError as exc:
+        log(f"failed to launch screenshot tool: {exc}")
+
+
+def watch_device(path: str) -> None:
+    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    log(f"watching {path}")
+    share_down = False
+    last_shot = 0.0
+    last_beat = 0.0
+    try:
+        os.write(fd, HEARTBEAT)
+        last_beat = time.monotonic()
+        while True:
+            now = time.monotonic()
+            if now - last_beat >= HEARTBEAT_SEC:
+                try:
+                    os.write(fd, HEARTBEAT)
+                except OSError:
+                    return
+                last_beat = now
+
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if not ready:
+                if not Path(path).exists():
+                    return
+                continue
+
+            try:
+                data = os.read(fd, 64)
+            except BlockingIOError:
+                continue
+            except OSError:
+                return
+
+            if len(data) < 61 or data[0] != 0x12:
+                continue
+
+            pressed = bool(data[60] & SHARE_MASK)
+            if pressed and not share_down:
+                if now - last_shot >= DEBOUNCE_SEC:
+                    take_screenshot()
+                    last_shot = now
+            share_down = pressed
+    finally:
+        os.close(fd)
+
+
+def main() -> int:
+    log("Cyclone 2 share button screenshot service")
+    while True:
+        path = find_vendor_hidraw()
+        if path is None:
+            time.sleep(RESCAN_SEC)
+            continue
+        try:
+            watch_device(path)
+        except PermissionError:
+            log(f"permission denied opening {path}")
+            time.sleep(RESCAN_SEC)
+        except FileNotFoundError:
+            time.sleep(RESCAN_SEC)
+        log("controller disconnected, waiting")
+        time.sleep(RESCAN_SEC)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)
